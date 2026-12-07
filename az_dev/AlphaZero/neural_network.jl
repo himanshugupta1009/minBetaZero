@@ -177,7 +177,7 @@ function (critic::Critic)(x)
     DEBUG[] && @assert all(isfinite, x)
     net_out = x |> critic.net
     DEBUG[] && @assert all(isfinite, net_out) "$x"
-    nominal_value = size(net_out, 1) == 1 ? net_out : critic.categories' * softmax(net_out; dims=1)
+    nominal_value = size(net_out, 1) == 1 ? net_out : reshape(critic.categories, 1, :) * softmax(net_out; dims=1)
     DEBUG[] && @assert all(isfinite, nominal_value)
     out = nominal_value |> critic.output_transform
     DEBUG[] && @assert all(isfinite, out)
@@ -198,7 +198,7 @@ function getloss(critic::Critic, input; value_target)
     mse = Flux.Zygote.ignore_derivatives() do
         critic.loss === Flux.Losses.mse && return loss
 
-        nominal_value = size(net_out, 1) == 1 ? net_out : critic.categories' * softmax(net_out; dims=1)
+        nominal_value = size(net_out, 1) == 1 ? net_out : reshape(critic.categories, 1, :) * softmax(net_out; dims=1)
         val_est = nominal_value |> critic.output_transform
         Flux.Losses.mse(val_est, target_scalar)
     end

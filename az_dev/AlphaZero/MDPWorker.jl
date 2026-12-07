@@ -71,14 +71,7 @@ function worker_main(worker::MDPWorker, n_steps::Integer; ntasks = Threads.nthre
     return nothing
 end
 
-#=
-Was `n_agents`. That ties GC frequency to an unrelated tuning parameter: cutting n_agents (e.g.
-64 -> 16, to let self-play agents run longer episodes before the worker resets -- see
-az_params.jl) had the side effect of making GC.gc(false) fire 4x more often, since it triggers
-once per this-many completed agent-decisions regardless of how many agents are live. A fixed
-interval decouples the two; 64 matches the old implicit behavior from when n_agents defaulted to
-64, a known-reasonable cadence.
-=#
+# GC.gc(false) fires once per this many completed agent-decisions, independent of n_agents.
 const GC_INTERVAL = 64
 
 function actor_critic_worker(worker::MDPWorker, response_ch::Channel, target_steps::Integer)

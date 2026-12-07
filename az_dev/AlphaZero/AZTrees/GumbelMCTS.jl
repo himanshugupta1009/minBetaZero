@@ -10,16 +10,15 @@ struct GumbelSearch{Tree, A, M, RNG}
     alpha_o         :: Float64
     cscale          :: Float64
     cvisit          :: Float64
-    #=
-    Caps how many DISTINCT actions get expanded at any single non-root node (select_nonroot_action!
-    below). m_acts_init/SeqHalf already narrow the ROOT's breadth over time, but interior nodes
-    have no analogous limit: select_nonroot_action!'s argmax runs over every legal action with no
-    visit-count penalty for ones never tried from that node, so a high-prior action can win and
-    branch out a new child at any node, at any depth, for as long as budget remains. Defaults to
-    typemax(Int) (no cap, i.e. current behavior) so existing callers are unaffected; a concrete Int
-    keeps this field type-stable in a function called on every MCTS iteration, unlike Union{Nothing,Int}.
-    =#
+    # Caps how many distinct actions are expanded at a single non-root node; typemax(Int) is no cap.
     max_actions_per_node :: Int
+    # Selects get_sigma's denominator: true uses the whole tree's Q-spread, false the node's own.
+    global_dq       :: Bool
+    # Action indices (into ordered_actions) exempt from Sequential Halving elimination until each
+    # has received guaranteed_min_visits. Indices not listed are unaffected, and this does not
+    # change the initial m_acts_init sampling in mcts_backward_root!.
+    guaranteed_actions    :: Vector{Int}
+    guaranteed_min_visits :: Int
     rng             :: RNG
     policy_scratch  :: Vector{Float32}
 
@@ -31,6 +30,9 @@ struct GumbelSearch{Tree, A, M, RNG}
             cscale        :: Real = 0.1,
             cvisit        :: Real = 50,
             max_actions_per_node :: Integer = typemax(Int),
+            global_dq     :: Bool = false,
+            guaranteed_actions    :: AbstractVector{<:Integer} = Int[],
+            guaranteed_min_visits :: Integer = 0,
             rng           :: RNG  = Random.default_rng()
         ) where {S, A, M <: MDP{S, A}, RNG <: AbstractRNG}
 
@@ -47,6 +49,8 @@ struct GumbelSearch{Tree, A, M, RNG}
         cscale  = Float64(cscale)
         cvisit  = Float64(cvisit)
         max_actions_per_node = Int(max_actions_per_node)
+        guaranteed_actions    = Int.(guaranteed_actions)
+        guaranteed_min_visits = Int(guaranteed_min_visits)
 
         tree = GuidedTree{S, Int32, Float32}(tree_queries + 1, na, ceil(Int, k_o))
 
@@ -65,6 +69,9 @@ struct GumbelSearch{Tree, A, M, RNG}
             cscale,
             cvisit,
             max_actions_per_node,
+            global_dq,
+            guaranteed_actions,
+            guaranteed_min_visits,
             rng,
             policy_scratch
         )
@@ -154,6 +161,8 @@ function mcts_forward_nonroot!(planner::GumbelSearch)
     while !exit_flag
         a, sa_idx = select_action!(planner, s_idx)
 
+        # Progressive widening: sample a new child while under the k_o * Nha^alpha_o budget,
+        # otherwise descend into the least-visited existing one.
         if n_sa_children(tree, sa_idx) < k_o * Nha[sa_idx] ^ alpha_o
             s_querry, r = @gen(:sp, :r)(mdp, state[s_idx], a, rng)
             s_idx = insert_state!(tree, s_querry, sa_idx, r)
@@ -238,21 +247,8 @@ function mcts_backward_nonroot!(planner::GumbelSearch, value::Real, logits)
 
     sa_idx, s_idx = pop_stack!(tree)
 
-    #=
-    A true terminal has zero continuation value by definition. The network was never trained on
-    the terminal-sentinel state encoding (e.g. this domain's out-of-bounds (-100,-100,-100)
-    position), so its output there is meaningless extrapolation, not a value estimate. Force it
-    to 0 so reward[s_idx] -- the real, already-known terminal reward captured by insert_state!
-    when this node was created -- is the entire signal for this edge, exactly like every
-    ancestor's edge in the while loop below.
-
-    Without this, the leaf's own transition reward was ALSO being dropped from its first backup
-    (the old code used `value` -- the network's raw output -- directly as Qha[sa_idx], never
-    reading reward[s_idx] at this level, only for ancestors). For an ordinary step that's a small
-    uniform bias; for a terminal step it discarded the only ground-truth signal MCTS had for
-    "did this action lead to a crash or the goal" and replaced it with unconstrained network
-    output on an out-of-distribution input.
-    =#
+    # A terminal leaf has zero continuation value, so the transition reward captured by
+    # insert_state! is the entire signal for this edge.
     isterminal(mdp, tree.state[s_idx]) && (value = zero(value))
 
     update_prior!(tree, s_idx, logits, value)
@@ -315,15 +311,23 @@ function select_root_action!(planner::GumbelSearch)
 end
 
 function reduce_root_actions!(planner::GumbelSearch)
-    (; tree, live_actions) = planner
-    (; Qha, prior_logits) = tree
+    (; tree, live_actions, guaranteed_actions, guaranteed_min_visits) = planner
+    (; Qha, Nha, prior_logits) = tree
 
     sigma = get_sigma(planner, 1)
+    protected(ai, sa_idx) = ai in guaranteed_actions && Nha[sa_idx] < guaranteed_min_visits
 
     for _ in 1:floor(Int, count(live_actions) / 2)
+        eligible = Iterators.filter(
+            (ai, sa_idx)::Tuple -> !protected(ai, sa_idx),
+            live_root_actions(planner)
+        )
+        # Every remaining live action is protected (still under guaranteed_min_visits) -- stop
+        # eliminating this round rather than cut one of them anyway.
+        isempty(eligible) && break
         ai, _ = argmin(
             (ai, sa_idx)::Tuple -> prior_logits[ai, 1] + sigma * Qha[sa_idx],
-            live_root_actions(planner)
+            eligible
         )
         live_actions[ai] = false
     end
@@ -354,14 +358,8 @@ function select_nonroot_action!(planner::GumbelSearch, s_idx::Integer)
         end
     end
 
-    #=
-    Once this node already has max_actions_per_node distinct children, forbid branching out to a
-    NEW one -- an action with no existing sa_idx here has no Nha/(1+Nh) penalty above, so with no
-    cap a high-prior action can win the argmax and create a new child at any node, at any depth,
-    diluting depth in favor of breadth. Restricting the argmax to already-expanded children once
-    the cap is hit sends the rest of this node's budget deeper into the actions already chosen,
-    instead of wider across new ones. No-op when max_actions_per_node is typemax(Int) (default).
-    =#
+    # At the cap, restrict the argmax to already-expanded children so the rest of this node's
+    # budget goes deeper rather than branching wider. No-op at typemax(Int).
     if n_children >= max_actions_per_node
         @inbounds for ai in eachindex(max_target)
             iszero(tree.s_children[ai, s_idx]) && (max_target[ai] = -Inf32)
@@ -392,17 +390,10 @@ function get_improved_policy(planner::GumbelSearch, s_idx::Integer)
     end
 
     Nh_s  = Nh[s_idx]
-    v_mix = if iszero(n_children)
-        #=
-        No child has been expanded yet, so v_mix is just the network's own estimate -- this
-        is the Nh == 0 limit of the mixed formula below.
-
-        Do NOT fold this back into the general expression. `sum_pi_q / sum_pi` is 0/0 = NaN
-        here, and the Nh == 0 weight does NOT annihilate it: `0//1 * NaN == NaN` in Julia.
-        Every improved logit then became NaN, and select_nonroot_action!'s `argmax` silently
-        returned action index 1 for every freshly created node -- so each subtree degenerated
-        into a chain of "action 1 forever", flattening all root Q values.
-        =#
+    v_mix = if iszero(sum_pi)
+        # No prior weight on any expanded action: v_mix is the network's own estimate, the
+        # no-visited-weight limit of the mixed formula below. Kept as a separate branch because
+        # `sum_pi_q / sum_pi` is 0/0 = NaN here and no finite weight annihilates a NaN.
         float(prior_value[s_idx])
     else
         visited_value = sum_pi_q / sum_pi
@@ -437,8 +428,8 @@ function softmax!(y, x)
     y ./= sum(y)
 end
 
-function get_sigma(planner::GumbelSearch, s_idx::Integer; eps=1e-6, global_dq=true)
-    (; tree, cscale, cvisit) = planner
+function get_sigma(planner::GumbelSearch, s_idx::Integer; eps=1e-6)
+    (; tree, cscale, cvisit, global_dq) = planner
 
     dq = get_dq(planner.tree, s_idx; eps, global_dq)
 

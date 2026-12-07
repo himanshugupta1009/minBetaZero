@@ -115,7 +115,7 @@ function update_dq!(tree::GuidedTree, q)
     return nothing
 end
 
-function get_dq(tree::GuidedTree, s_idx::Integer; eps=1e-6, global_dq::Bool=true)
+function get_dq(tree::GuidedTree, s_idx::Integer; eps=1e-6, global_dq::Bool=false)
     if global_dq
         qmin = tree.qmin
         qmax = tree.qmax
